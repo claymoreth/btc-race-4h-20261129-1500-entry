@@ -34,7 +34,10 @@ first_close_ms), because the competition grades two different windows:
      runs only until 26 trade decisions, from scored bar 30, so the
      guardrail clears with margin even in a window where the core trades
      once -- and it stops once the count is safe, so it cannot churn the
-     account all window.
+     account all window. Filler target 30 was tested 30 Nov (lab round 7
+     predicted it better on every metric) and REVERTED: on the real bot
+     it lost on 5 of 6 race blocks (total -$14.04 vs -$13.10 at 26), so
+     the lab replay and the live bot disagree here and the live bot wins.
 
 Why this shape: on this data the 1-minute moves are tiny (stdev 5.7 bps,
 mean |return| 2.4 bps) against a ~12 bps round-trip cost, so fast signals
@@ -97,6 +100,10 @@ _closes = []            # every close seen (warm-up bars included)
 _mode = "flat"          # flat | core | fill
 _peak = 0               # highest close while in the current position
 _exit_peak = 0          # peak the trailing stop exited from (0 = never exited)
+_exit_seq = 0           # scored bar of the latest trailing-stop exit
+_EXIT_COOLDOWN = 30     # bars after a stop-out during which flat filler
+                        # flips stay off while the close is still below
+                        # _exit_peak (downtrend regime)
 _trades = 0             # trade decisions made so far (pacing counter)
 _slices_out = 0         # filler slices currently sold out of the core
 
@@ -165,7 +172,7 @@ def _dev_order(state, scored_seq):
 
 def _race_order(state, close, scored_seq):
     """Causal race strategy: core trend leg plus pace-gated filler leg."""
-    global _mode, _peak, _exit_peak, _trades, _slices_out
+    global _mode, _peak, _exit_peak, _exit_seq, _trades, _slices_out
     cl = _closes
     mom_up = len(cl) > LOOKBACK_BARS and close > cl[-1 - LOOKBACK_BARS]
     one_up = len(cl) > 1 and close > cl[-2]
@@ -205,6 +212,7 @@ def _race_order(state, close, scored_seq):
         # Core mode: trailing stop only; re-entry is gated by _exit_peak.
         if close * BPS <= _peak * (BPS - TRAIL_BPS):
             _exit_peak = _peak
+            _exit_seq = scored_seq
             _mode = "flat"
             _slices_out = 0
             _trades += 1
@@ -259,6 +267,17 @@ def _race_order(state, close, scored_seq):
             }]
         return []
     if pace and one_up and state.cash >= FILL_NOTIONAL:
+        # No counter-trend flips right after a stop-out: for 30 bars
+        # after the exit, while the close is still below the peak the
+        # stop exited from, the window is in a downtrend regime and
+        # 1-bar up-flips there only pay the round-trip cost. Lab: this
+        # cooldown leaves the block median unchanged, improves the worst
+        # block slightly (-$7.49 vs -$7.63) and keeps 34/34 trades; a
+        # full (unbounded) suppression was rejected because it drops one
+        # block to 18 trades, under the 20-trade guardrail.
+        if (_exit_peak and close <= _exit_peak
+                and scored_seq - _exit_seq < _EXIT_COOLDOWN):
+            return []
         _mode = "fill"
         _peak = close
         _trades += 1
